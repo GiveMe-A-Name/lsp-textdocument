@@ -242,6 +242,17 @@ impl FullTextDocument {
                     self.content
                         .replace_range((start_offset as usize)..(end_offset as usize), text);
 
+                    // A CRLF spanning the edit boundary is a single line ending.
+                    // Scanning the inserted text alone would count both halves.
+                    let joins_crlf = |at: usize| {
+                        self.content[..at].ends_with('\r') && self.content[at..].starts_with('\n')
+                    };
+                    let at = start_offset as usize;
+                    if joins_crlf(at) || joins_crlf(at + text.len()) {
+                        self.line_offsets = computed_line_offsets(&self.content, true, None);
+                        continue;
+                    }
+
                     let (start_line, end_line) = (start.line, end.line);
                     assert!(start_line <= end_line);
                     let added_line_offsets = computed_line_offsets(text, false, Some(start_offset));
@@ -855,6 +866,30 @@ mod tests {
 
         assert_eq!(&text_document.content, new_text);
         assert_eq!(text_document.line_offsets, vec![0, 6]);
+    }
+
+    #[test]
+    fn test_update_joins_crlf() {
+        for (original, start, end, replacement) in [
+            ("a\rb", Position::new(1, 0), Position::new(1, 0), "\n"),
+            ("a\nb", Position::new(0, 1), Position::new(0, 1), "\r"),
+            ("a\rX\nb", Position::new(1, 0), Position::new(1, 1), ""),
+        ] {
+            let mut doc = FullTextDocument::new("js".into(), 1, original.into());
+            doc.update(
+                &[TextDocumentContentChangeEvent {
+                    range: Some(Range::new(start, end)),
+                    range_length: None,
+                    text: replacement.into(),
+                }],
+                2,
+            );
+            assert_eq!(doc.content, "a\r\nb");
+            assert_eq!(doc.line_offsets, vec![0, 3]);
+            assert_eq!(doc.offset_at(Position::new(1, 0)), 3);
+            assert_eq!(doc.position_at(3), Position::new(1, 0));
+            assert_eq!(doc.version(), 2);
+        }
     }
 
     #[test]
