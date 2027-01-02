@@ -37,6 +37,18 @@ fn computed_line_offsets(text: &str, is_at_line_start: bool, text_offset: Option
     line_offsets
 }
 
+/// Strips a single trailing line ending (`\r\n`, `\n`, or `\r`) from a line slice.
+/// Per LSP 3.17, positions are line-ending agnostic and clamp before the line terminator.
+fn strip_line_ending(line: &str) -> &str {
+    if let Some(stripped) = line.strip_suffix("\r\n") {
+        stripped
+    } else if let Some(stripped) = line.strip_suffix(['\n', '\r']) {
+        stripped
+    } else {
+        line
+    }
+}
+
 /// given a string (in UTF-8) and a byte offset, returns the offset in UTF-16 code units
 ///
 /// for example, consider a string containing a single 4-byte emoji. 4-byte characters
@@ -301,10 +313,16 @@ impl FullTextDocument {
                 },
                 0,
             )
-        } else if self.content.as_bytes().get(offset as usize - 1) == Some(&b'\n') {
-            if self.line_offsets[position.line as usize] == offset {
+        } else if position.line >= self.line_count() {
+            // Clamp out-of-range lines to the canonical end-of-document position.
+            (self.position_at(offset), offset)
+        } else if matches!(
+            self.content.as_bytes().get(offset as usize - 1),
+            Some(b'\n' | b'\r')
+        ) {
+            if self.line_offsets.get(position.line as usize) == Some(&offset) {
                 (*position, offset)
-            } else if self.line_offsets[position.line as usize + 1] == offset {
+            } else if self.line_offsets.get(position.line as usize + 1) == Some(&offset) {
                 (
                     Position {
                         line: position.line + 1,
@@ -376,7 +394,7 @@ impl FullTextDocument {
             let len: u32 = self.content_len();
             let eol_offset = self.line_offsets.get((line + 1) as usize).unwrap_or(&len);
             let line = &self.content[line_offset as usize..*eol_offset as usize];
-            (line, line_offset)
+            (strip_line_ending(line), line_offset)
         })
     }
 
@@ -550,7 +568,7 @@ mod tests {
             line: 0,
             character: 100,
         });
-        assert_eq!(offset, 8);
+        assert_eq!(offset, 7);
     }
 
     #[test]
@@ -976,32 +994,32 @@ mod tests {
         );
     }
 
-    /// It turns out that there are multiple values for Position that can map to
-    /// the same offset following a newline.
+    /// Positions at or beyond the end of a line clamp to the same offset before
+    /// the line ending, distinct from the start of the following line.
     #[test]
     fn test_multiple_position_same_offset() {
         let text_document = full_text_document();
         let end_of_first_line = Position {
             line: 0,
+            character: 2,
+        };
+        let past_end_of_first_line = Position {
+            line: 0,
             character: 3,
+        };
+        let beyond_end_of_first_line = Position {
+            line: 0,
+            character: 10_000,
         };
         let start_of_second_line = Position {
             line: 1,
             character: 0,
         };
-        assert_eq!(
-            text_document.offset_at(end_of_first_line),
-            text_document.offset_at(start_of_second_line)
-        );
 
-        let beyond_end_of_first_line = Position {
-            line: 0,
-            character: 10_000,
-        };
-        assert_eq!(
-            text_document.offset_at(beyond_end_of_first_line),
-            text_document.offset_at(start_of_second_line)
-        );
+        assert_eq!(text_document.offset_at(end_of_first_line), 2);
+        assert_eq!(text_document.offset_at(past_end_of_first_line), 2);
+        assert_eq!(text_document.offset_at(beyond_end_of_first_line), 2);
+        assert_eq!(text_document.offset_at(start_of_second_line), 3);
     }
 
     #[test]
@@ -1014,15 +1032,15 @@ mod tests {
         doc.update(
             &[TextDocumentContentChangeEvent {
                 range: Some(Range {
-                    // After \n at the end of line 1.
+                    // Start of line 2 (after \n at the end of line 1).
                     start: Position {
-                        line: 1,
-                        character: 10,
-                    },
-                    // After \n at the end of line 2.
-                    end: Position {
                         line: 2,
-                        character: 10,
+                        character: 0,
+                    },
+                    // Start of line 3 (after \n at the end of line 2).
+                    end: Position {
+                        line: 3,
+                        character: 0,
                     },
                 }),
                 range_length: None,
@@ -1039,6 +1057,40 @@ mod tests {
             ),
         );
         assert_eq!(doc.line_offsets, vec!(0, 10, 20, 30, 40, 50, 60));
+    }
+
+    #[test]
+    fn test_insert_using_clamped_positions_past_end_of_line() {
+        let mut doc = FullTextDocument::new(
+            "text".to_string(),
+            0,
+            "0:1332533\n0:1332534\n0:1332535\n0:1332536\n".to_string(),
+        );
+        doc.update(
+            &[TextDocumentContentChangeEvent {
+                range: Some(Range {
+                    // Clamps before \n at the end of line 1.
+                    start: Position {
+                        line: 1,
+                        character: 10,
+                    },
+                    // Clamps before \n at the end of line 2.
+                    end: Position {
+                        line: 2,
+                        character: 10,
+                    },
+                }),
+                range_length: None,
+                text: "1:6188912\n1:6188913\n1:6188914\n".to_string(),
+            }],
+            1,
+        );
+        assert_eq!(
+            doc.get_content(None),
+            "0:1332533\n0:13325341:6188912\n1:6188913\n1:6188914\n\n0:1332536\n",
+        );
+        assert_eq!(doc.line_offsets, vec![0, 10, 29, 39, 49, 50, 60]);
+        assert_positions_match_fresh(&doc);
     }
 
     #[test]
@@ -1103,5 +1155,273 @@ mod tests {
         );
         assert_eq!(doc.get_content(None), "\u{20AC}45678X\n123456789\n",);
         assert_eq!(doc.line_offsets, vec!(0, 10, 20));
+    }
+
+    fn assert_positions_match_fresh(doc: &FullTextDocument) {
+        let fresh = FullTextDocument::new_with_encoding(
+            doc.language_id().to_string(),
+            doc.version(),
+            doc.get_content(None).to_string(),
+            doc.encoding(),
+        );
+        assert_eq!(doc.line_offsets, fresh.line_offsets);
+        for offset in 0..=doc.content_len() {
+            assert_eq!(
+                doc.position_at(offset),
+                fresh.position_at(offset),
+                "position_at({offset}) mismatch for {:?}",
+                doc.get_content(None)
+            );
+        }
+        for line in 0..=doc.line_count() {
+            for character in [0, 1, 2, 3, 4, 5, 100] {
+                let pos = Position::new(line, character);
+                assert_eq!(
+                    doc.offset_at(pos),
+                    fresh.offset_at(pos),
+                    "offset_at({pos:?}) mismatch for {:?}",
+                    doc.get_content(None)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_edit_past_end_of_crlf_line() {
+        let mut doc = FullTextDocument::new("text".to_string(), 1, "a\r\nb".to_string());
+        doc.update(
+            &[TextDocumentContentChangeEvent {
+                range: Some(Range::new(Position::new(0, 2), Position::new(0, 2))),
+                range_length: None,
+                text: "x".to_string(),
+            }],
+            2,
+        );
+        assert_eq!(doc.get_content(None), "ax\r\nb");
+        assert_eq!(doc.line_offsets, vec![0, 4]);
+        assert_eq!(doc.offset_at(Position::new(0, 2)), 2);
+        assert_positions_match_fresh(&doc);
+    }
+
+    #[test]
+    fn test_edit_past_end_of_lone_cr_line() {
+        let mut doc = FullTextDocument::new("text".to_string(), 1, "a\rb".to_string());
+        doc.update(
+            &[TextDocumentContentChangeEvent {
+                range: Some(Range::new(Position::new(0, 2), Position::new(0, 2))),
+                range_length: None,
+                text: "x".to_string(),
+            }],
+            2,
+        );
+        assert_eq!(doc.get_content(None), "ax\rb");
+        assert_eq!(doc.line_offsets, vec![0, 3]);
+        assert_positions_match_fresh(&doc);
+    }
+
+    #[test]
+    fn test_line_ending_positions_across_encodings() {
+        // (text, line0_bytes, eol_bytes, utf8_units, utf16_units, utf32_units)
+        let cases = [
+            ("a\r\nb", 1u32, 2u32, 1u32, 1u32, 1u32),
+            ("a\nb", 1, 1, 1, 1, 1),
+            ("a\rb", 1, 1, 1, 1, 1),
+            ("\r\n", 0, 2, 0, 0, 0),
+            ("\n", 0, 1, 0, 0, 0),
+            ("\r", 0, 1, 0, 0, 0),
+            ("\u{20AC}\r\nb", 3, 2, 3, 1, 1),
+            ("\u{1F496}\r\nb", 4, 2, 4, 2, 1),
+        ];
+
+        for encoding in [
+            PositionEncodingKind::UTF8,
+            PositionEncodingKind::UTF16,
+            PositionEncodingKind::UTF32,
+        ] {
+            for (text, line0_bytes, eol_bytes, utf8_units, utf16_units, utf32_units) in cases {
+                let doc = FullTextDocument::new_with_encoding(
+                    "text".to_string(),
+                    1,
+                    text.to_string(),
+                    encoding.clone(),
+                );
+                let line0_units = if encoding == PositionEncodingKind::UTF8 {
+                    utf8_units
+                } else if encoding == PositionEncodingKind::UTF16 {
+                    utf16_units
+                } else {
+                    utf32_units
+                };
+
+                // Positions at or past line 0 content clamp before the line terminator.
+                for extra in [0, 1, 2, 100] {
+                    assert_eq!(
+                        doc.offset_at(Position::new(0, line0_units + extra)),
+                        line0_bytes,
+                        "encoding={encoding:?}, text={text:?}, extra={extra}"
+                    );
+                }
+
+                // Next line starts immediately after the line terminator.
+                let next_line_offset = line0_bytes + eol_bytes;
+                assert_eq!(doc.offset_at(Position::new(1, 0)), next_line_offset);
+                assert_eq!(doc.position_at(next_line_offset), Position::new(1, 0));
+
+                // Offsets at the line ending (including between \r and \n) clamp to line 0 end.
+                assert_eq!(
+                    doc.position_at(line0_bytes),
+                    Position::new(0, line0_units),
+                    "encoding={encoding:?}, text={text:?}"
+                );
+                if eol_bytes == 2 {
+                    assert_eq!(
+                        doc.position_at(line0_bytes + 1),
+                        Position::new(0, line0_units),
+                        "offset inside CRLF did not clamp: encoding={encoding:?}, text={text:?}"
+                    );
+                }
+            }
+        }
+
+        // Surrogate pair rounding in UTF-16 alongside CRLF.
+        let emoji_utf16 = FullTextDocument::new_with_encoding(
+            "text".to_string(),
+            1,
+            "\u{1F496}\r\nb".to_string(),
+            PositionEncodingKind::UTF16,
+        );
+        assert_eq!(emoji_utf16.offset_at(Position::new(0, 1)), 0);
+        assert_eq!(emoji_utf16.position_at(2), Position::new(0, 0));
+        assert_eq!(emoji_utf16.position_at(4), Position::new(0, 2));
+        assert_eq!(emoji_utf16.position_at(5), Position::new(0, 2));
+        assert_eq!(emoji_utf16.position_at(6), Position::new(1, 0));
+    }
+
+    #[test]
+    fn test_update_out_of_range_line() {
+        for original in ["a\n", "a\r", "a\r\n", "a\nb", "a\rb"] {
+            for (extra_lines, inserted) in [(0u32, "x"), (5u32, "x\ny")] {
+                let mut doc = FullTextDocument::new("text".to_string(), 1, original.to_string());
+                let out_of_range = Position::new(doc.line_count() + extra_lines, 10);
+                doc.update(
+                    &[TextDocumentContentChangeEvent {
+                        range: Some(Range::new(out_of_range, out_of_range)),
+                        range_length: None,
+                        text: inserted.to_string(),
+                    }],
+                    2,
+                );
+                assert_eq!(doc.get_content(None), format!("{original}{inserted}"));
+                assert_positions_match_fresh(&doc);
+            }
+
+            // Replacing from a valid start to an out-of-range end line should not panic.
+            let mut doc = FullTextDocument::new("text".to_string(), 1, original.to_string());
+            let end = Position::new(doc.line_count() + 2, 0);
+            doc.update(
+                &[TextDocumentContentChangeEvent {
+                    range: Some(Range::new(Position::new(0, 0), end)),
+                    range_length: None,
+                    text: "z".to_string(),
+                }],
+                2,
+            );
+            assert_eq!(doc.get_content(None), "z");
+            assert_positions_match_fresh(&doc);
+        }
+    }
+
+    #[test]
+    fn test_edit_at_start_of_line_after_lone_cr() {
+        let mut doc = FullTextDocument::new("text".to_string(), 1, "a\rb".to_string());
+        doc.update(
+            &[TextDocumentContentChangeEvent {
+                range: Some(Range::new(Position::new(1, 0), Position::new(1, 0))),
+                range_length: None,
+                text: "x".to_string(),
+            }],
+            2,
+        );
+        assert_eq!(doc.get_content(None), "a\rxb");
+        assert_eq!(doc.line_offsets, vec![0, 2]);
+        assert_positions_match_fresh(&doc);
+
+        doc.update(
+            &[TextDocumentContentChangeEvent {
+                range: Some(Range::new(Position::new(1, 0), Position::new(1, 1))),
+                range_length: None,
+                text: "yz".to_string(),
+            }],
+            3,
+        );
+        assert_eq!(doc.get_content(None), "a\ryzb");
+        assert_eq!(doc.line_offsets, vec![0, 2]);
+        assert_positions_match_fresh(&doc);
+    }
+
+    #[test]
+    fn test_update_joins_crlf_edge_cases() {
+        let cases = [
+            // Deleting characters between \r and \n joins them into a single CRLF.
+            (
+                "a\rXY\nb",
+                Position::new(1, 0),
+                Position::new(1, 2),
+                "",
+                "a\r\nb",
+                vec![0, 3],
+            ),
+            // Inserting \r before \r\n creates a lone \r followed by \r\n.
+            (
+                "a\r\nb",
+                Position::new(0, 1),
+                Position::new(0, 1),
+                "\r",
+                "a\r\r\nb",
+                vec![0, 2, 4],
+            ),
+            // Inserting \n before \r\n keeps both terminators separate.
+            (
+                "a\r\nb",
+                Position::new(0, 1),
+                Position::new(0, 1),
+                "\n",
+                "a\n\r\nb",
+                vec![0, 2, 4],
+            ),
+            // Multi-line deletion bringing \r and \n together.
+            (
+                "a\rX\nY\nb",
+                Position::new(1, 0),
+                Position::new(2, 1),
+                "",
+                "a\r\nb",
+                vec![0, 3],
+            ),
+            // Multi-line replacement ending with \r right before an existing \n.
+            (
+                "a\rfoo\nbar",
+                Position::new(0, 1),
+                Position::new(1, 3),
+                "\r",
+                "a\r\nbar",
+                vec![0, 3],
+            ),
+        ];
+
+        for (original, start, end, replacement, expected_content, expected_offsets) in cases {
+            let mut doc = FullTextDocument::new("text".to_string(), 1, original.to_string());
+            doc.update(
+                &[TextDocumentContentChangeEvent {
+                    range: Some(Range::new(start, end)),
+                    range_length: None,
+                    text: replacement.to_string(),
+                }],
+                2,
+            );
+            assert_eq!(doc.get_content(None), expected_content);
+            assert_eq!(doc.line_offsets, expected_offsets);
+            assert_positions_match_fresh(&doc);
+        }
     }
 }
